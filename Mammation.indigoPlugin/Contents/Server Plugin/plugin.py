@@ -869,6 +869,59 @@ class Plugin(indigo.PluginBase):
         )
         return any(m in s for m in markers)
 
+    # A link that has been down this long, or silent this long, gets its broker
+    # credentials re-minted and reconnected. Silence threshold is generous: the
+    # keepalive get_report_cfg every few minutes normally produces traffic.
+    _MQTT_DOWN_GRACE = 600.0
+    _MQTT_SILENCE_GRACE = 1200.0
+    _MQTT_RECOVERY_MIN_INTERVAL = 900.0
+
+    async def _mqtt_health_check(self, dev_id: int, mgr, account: str) -> None:
+        """Detect a dead or silent Mammotion MQTT link and recover it.
+
+        Before this, the idle loop only checked that the manager object existed, so
+        an expired JWT or wedged broker connection left the device showing
+        "Connected" with frozen states indefinitely.
+        """
+        import time as _time
+        try:
+            cloud = getattr(mgr, "mqtt_list", {}).get(f"{account}_mammotion")
+            mqtt_client = getattr(cloud, "_mqtt_client", None) if cloud else None
+            if mqtt_client is None or not hasattr(mqtt_client, "refresh_credentials"):
+                return
+            now = _time.time()
+            if not hasattr(self, "_mqtt_down_since"):
+                self._mqtt_down_since = {}
+                self._mqtt_last_recovery = {}
+
+            connected = bool(getattr(mqtt_client, "is_connected", False))
+            if connected:
+                self._mqtt_down_since.pop(dev_id, None)
+            else:
+                self._mqtt_down_since.setdefault(dev_id, now)
+
+            reason = None
+            down_since = self._mqtt_down_since.get(dev_id)
+            if down_since is not None and now - down_since > self._MQTT_DOWN_GRACE:
+                reason = f"MQTT down for {int(now - down_since)}s"
+            last_msg = getattr(mqtt_client, "last_message_at", None)
+            if connected and last_msg is not None and now - last_msg > self._MQTT_SILENCE_GRACE:
+                reason = f"no MQTT messages for {int(now - last_msg)}s"
+            if reason is None:
+                return
+
+            last_recovery = self._mqtt_last_recovery.get(dev_id, 0.0)
+            if now - last_recovery < self._MQTT_RECOVERY_MIN_INTERVAL:
+                return
+            self._mqtt_last_recovery[dev_id] = now
+            self.logger.warning(f"Mammotion link unhealthy ({reason}) — refreshing MQTT credentials and reconnecting")
+            self._set_status(dev_id, "Reconnecting MQTT...")
+            if await mqtt_client.refresh_credentials(reason):
+                self._mqtt_down_since.pop(dev_id, None)
+                self._set_status(dev_id, "Connected")
+        except Exception as ex:
+            self.logger.debug(f"MQTT health check error: {ex}")
+
     async def _session_manager(self, dev_id: int):
         backoff = 2.0
         last_login_failure_msg = None
@@ -958,9 +1011,13 @@ class Plugin(indigo.PluginBase):
                     self._periodic_tasks[dev_id].cancel()
                 self._periodic_tasks[dev_id] = asyncio.create_task(self._periodic_status(dev_id))
 
-                # Idle while connected
+                # Idle while connected, checking MQTT link health about once a minute
+                idle_ticks = 0
                 while not self.stopThread and self._mgr.get(dev_id) is mgr:
                     await asyncio.sleep(2.0)
+                    idle_ticks += 1
+                    if idle_ticks % 30 == 0:
+                        await self._mqtt_health_check(dev_id, mgr, account)
 
             except asyncio.CancelledError:
                 break
@@ -1198,7 +1255,7 @@ class Plugin(indigo.PluginBase):
             sm = getattr(device, "state_manager", None)
             if sm is not None and hasattr(sm, "cloud_on_notification_callback"):
 
-                def _sm_cloud_notify(res):
+                async def _sm_cloud_notify(res):
                     """
                     res: tuple[str, Any] from MowerStateManager.notification:
                       ('nav'|'sys'|'driver'|'net'|'mul'|'ota', payload)
@@ -1282,6 +1339,8 @@ class Plugin(indigo.PluginBase):
                     # --- sys / others: just refresh Indigo; MowerStateManager has already updated report_data ---
                     self._schedule_state_refresh(dev_id)
 
+                self._detach_lib_handler(sm.cloud_on_notification_callback, dev_id, "sm_notify")
+                self._keep_lib_handler(dev_id, "sm_notify", _sm_cloud_notify)
                 sm.cloud_on_notification_callback.add_subscribers(_sm_cloud_notify)
                 self.logger.debug(
                     f"[SM-bind] cloud_on_notification_callback subscriber attached for '{mower_name}'"
@@ -1295,7 +1354,7 @@ class Plugin(indigo.PluginBase):
 
             if cloud and hasattr(cloud, "set_notification_callback"):
 
-                def _cloud_notify(res):
+                async def _cloud_notify(res):
                     # PyMammotion still calls this for some messages (e.g. map sync nav),
                     # but detailed logic lives in state_manager.cloud_on_notification_callback.
                     try:
@@ -1312,6 +1371,10 @@ class Plugin(indigo.PluginBase):
                     # Always trigger a refresh; state_manager has already updated the device
                     self._schedule_state_refresh(dev_id)
 
+                sm_for_cloud = getattr(device, "state_manager", None)
+                if sm_for_cloud is not None:
+                    self._detach_lib_handler(sm_for_cloud.cloud_on_notification_callback, dev_id, "cloud_notify")
+                self._keep_lib_handler(dev_id, "cloud_notify", _cloud_notify)
                 cloud.set_notification_callback(_cloud_notify)
                 self.logger.info(
                     f"☁️ Cloud notification callback registered on device.cloud for '{mower_name}'"
@@ -1338,6 +1401,7 @@ class Plugin(indigo.PluginBase):
                                 self._event_loop,
                             )
 
+                    self._keep_lib_handler(dev_id, "cloud_error", _cloud_error_wrapper)
                     cloud.set_error_callback(_cloud_error_wrapper)
             else:
                 self.logger.debug("device.cloud or set_notification_callback not available")
@@ -1368,9 +1432,11 @@ class Plugin(indigo.PluginBase):
                 )
                 if callable(add_sub):
                     try:
-                        add_sub(lambda p: asyncio.run_coroutine_threadsafe(
-                            self._sm_update_properties(dev_id, p), self._event_loop
-                        ))
+                        async def _h_props(p, _dev_id=dev_id):
+                            await self._sm_update_properties(_dev_id, p)
+                        self._detach_lib_handler(props_cb, dev_id, "props")
+                        self._keep_lib_handler(dev_id, "props", _h_props)
+                        add_sub(_h_props)
                         self.logger.debug("[SM-bind] properties_callback subscriber attached")
                     except Exception as ex:
                         self.logger.debug(f"[SM-bind] properties_callback add_subscribers failed: {ex}")
@@ -1382,9 +1448,11 @@ class Plugin(indigo.PluginBase):
                 )
                 if callable(add_sub):
                     try:
-                        add_sub(lambda s: asyncio.run_coroutine_threadsafe(
-                            self._sm_update_status(dev_id, s), self._event_loop
-                        ))
+                        async def _h_status(s, _dev_id=dev_id):
+                            await self._sm_update_status(_dev_id, s)
+                        self._detach_lib_handler(status_cb, dev_id, "status")
+                        self._keep_lib_handler(dev_id, "status", _h_status)
+                        add_sub(_h_status)
                         self.logger.debug("[SM-bind] status_callback subscriber attached")
                     except Exception as ex:
                         self.logger.debug(f"[SM-bind] status_callback add_subscribers failed: {ex}")
@@ -1396,9 +1464,11 @@ class Plugin(indigo.PluginBase):
                 )
                 if callable(add_sub):
                     try:
-                        add_sub(lambda e: asyncio.run_coroutine_threadsafe(
-                            self._sm_update_event(dev_id, e), self._event_loop
-                        ))
+                        async def _h_event(e, _dev_id=dev_id):
+                            await self._sm_update_event(_dev_id, e)
+                        self._detach_lib_handler(event_cb, dev_id, "event")
+                        self._keep_lib_handler(dev_id, "event", _h_event)
+                        add_sub(_h_event)
                         self.logger.debug("[SM-bind] device_event_callback subscriber attached")
                     except Exception as ex:
                         self.logger.debug(f"[SM-bind] device_event_callback add_subscribers failed: {ex}")
@@ -1479,10 +1549,52 @@ class Plugin(indigo.PluginBase):
         self._schedule_state_refresh(dev_id)
 
     # ========== Schedule a safe refresh from callbacks ==========
-    def _schedule_state_refresh(self, dev_id: int):
+    def _schedule_state_refresh(self, dev_id: int, delay: float = 1.0):
+        """Coalesce bursts of notifications into one Indigo state refresh per `delay`."""
         if not self._event_loop:
             return
-        self._event_loop.call_soon_threadsafe(asyncio.create_task, self._refresh_states(dev_id))
+        if not hasattr(self, "_refresh_pending"):
+            self._refresh_pending = set()
+            self._refresh_tasks = set()
+
+        def _arm():
+            if dev_id in self._refresh_pending:
+                return
+            self._refresh_pending.add(dev_id)
+
+            async def _run():
+                try:
+                    await asyncio.sleep(delay)
+                finally:
+                    # Clear before refreshing so messages arriving mid-refresh re-arm.
+                    self._refresh_pending.discard(dev_id)
+                await self._refresh_states(dev_id)
+
+            task = asyncio.create_task(_run())
+            self._refresh_tasks.add(task)
+            task.add_done_callback(self._refresh_tasks.discard)
+
+        self._event_loop.call_soon_threadsafe(_arm)
+
+    # ---- pymammotion event handler lifetime ----
+    # pymammotion's Event stores handlers as WEAK references. A closure defined inside
+    # _enable_cloud_and_bind is garbage-collected the moment that function returns, and
+    # the library then silently drops it — live notifications stopped ~4s after every
+    # connect. Hold every handler strongly here, keyed per device, and detach the old
+    # one on rebind so relogins don't stack duplicate subscribers.
+    def _keep_lib_handler(self, dev_id: int, key: str, fn):
+        if not hasattr(self, "_lib_handlers"):
+            self._lib_handlers = {}
+        self._lib_handlers.setdefault(dev_id, {})[key] = fn
+
+    def _detach_lib_handler(self, data_event, dev_id: int, key: str):
+        old = getattr(self, "_lib_handlers", {}).get(dev_id, {}).get(key)
+        if old is None or data_event is None:
+            return
+        try:
+            data_event.on_data_event -= old
+        except Exception:
+            pass
 
     # ========== Lightweight periodic: refresh + keep report stream warm ==========
     async def _periodic_status(self, dev_id: int):

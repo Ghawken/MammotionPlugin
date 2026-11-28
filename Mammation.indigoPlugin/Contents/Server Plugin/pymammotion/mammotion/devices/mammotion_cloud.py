@@ -53,8 +53,11 @@ class MammotionCloud:
 
     async def on_ready(self) -> None:
         """Starts processing the queue and emits the ready event."""
-        loop = asyncio.get_event_loop()
-        loop.create_task(self.process_queue())
+        # on_ready fires on every (re)connect; start the queue consumer only once,
+        # otherwise each reconnect adds another concurrent consumer of the same queue.
+        task = getattr(self, "_queue_task", None)
+        if task is None or task.done():
+            self._queue_task = asyncio.get_event_loop().create_task(self.process_queue())
         await self.on_ready_event.data_event(None)
 
     def is_connected(self) -> bool:

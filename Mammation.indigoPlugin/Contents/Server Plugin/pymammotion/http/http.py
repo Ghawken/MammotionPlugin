@@ -208,7 +208,7 @@ class MammotionHTTP:
 
     async def handle_expiry(self, resp: Response) -> Response:
         if resp.code == 401 and self.account and self._password:
-            return await self.login_v2(self.account, self._password)
+            return await self.refresh_login()
         return resp
 
     async def login_by_email(self, email: str, password: str) -> Response[LoginResponseData]:
@@ -538,12 +538,42 @@ class MammotionHTTP:
         resp_dict = await resp.json()
         return response_factory(Response[dict], resp_dict)
 
+    # Minimum spacing between AUTOMATIC password logins. Every @refresh_token_decorator
+    # endpoint funnels into refresh_login(); if a refresh fails and the password login
+    # fails too, expires_in never advances, so without this every poll (~30s) fired
+    # another password grant — the pattern Mammotion punishes with a 40212 account
+    # deactivation. Explicit caller-initiated login_v2() calls are not throttled.
+    _AUTO_PASSWORD_LOGIN_MIN_INTERVAL = 900.0
+
     async def refresh_login(self) -> Response[LoginResponseData]:
-        if self.expires_in > time.time():
-            res = await self.refresh_token_v2()
-            if res.code == 0:
-                return res
-        return await self.login_v2(self.account, self._password)
+        # Prefer the refresh token whenever we hold one: it outlives the access
+        # token, so an expired access token (sleep, network outage) is still
+        # renewable without resending the password.
+        if self.login_info is not None and getattr(self.login_info, "refresh_token", None):
+            try:
+                res = await self.refresh_token_v2()
+                if res.code == 0:
+                    return res
+            except UnauthorizedException:
+                raise
+            except Exception:
+                pass
+
+        now = time.time()
+        last = getattr(self, "_last_auto_password_login", 0.0)
+        if now - last < self._AUTO_PASSWORD_LOGIN_MIN_INTERVAL:
+            raise UnauthorizedException(
+                "Token refresh failed and automatic password re-login is cooling down "
+                f"({int(self._AUTO_PASSWORD_LOGIN_MIN_INTERVAL - (now - last))}s left)"
+            )
+        self._last_auto_password_login = now
+        res = await self.login_v2(self.account, self._password)
+        if getattr(res, "code", None) != 0:
+            raise UnauthorizedException(
+                f"Automatic re-login failed: {getattr(res, 'msg', None) or 'Login failed'} "
+                f"(code {getattr(res, 'code', None)})"
+            )
+        return res
 
     async def login(self, account: str, password: str) -> Response[LoginResponseData]:
         """Logs in to the service using provided account and password."""

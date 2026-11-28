@@ -186,16 +186,23 @@ class Mammotion:
 
             await mammotion_http.refresh_login()
 
-            await self.connect_iot(exists_aliyun.cloud_client)
-            if len(mammotion_http.device_records.records) != 0:
-                await mammotion_http.get_mqtt_credentials()
+            # Accounts whose mowers migrated to the Mammotion platform have no Aliyun
+            # client at all — dereferencing it unconditionally made every refresh
+            # crash with AttributeError for them.
+            if exists_aliyun:
+                await self.connect_iot(exists_aliyun.cloud_client)
 
+            loop = asyncio.get_running_loop()
             if exists_aliyun and not exists_aliyun.is_connected():
-                loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, exists_aliyun.connect_async)
-            if exists_mammotion and not exists_mammotion.is_connected():
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, exists_mammotion.connect_async)
+            if exists_mammotion:
+                # Re-mint the broker JWT and reconnect with it. Merely refetching the
+                # credentials (as before) left the live paho client on the old JWT.
+                mqtt_client = exists_mammotion._mqtt_client
+                if hasattr(mqtt_client, "refresh_credentials"):
+                    await mqtt_client.refresh_credentials("account refresh_login")
+                elif not exists_mammotion.is_connected():
+                    await loop.run_in_executor(None, exists_mammotion.connect_async)
 
     @staticmethod
     def shim_cloud_devices(devices: list[DeviceRecord]) -> list[Device]:
@@ -416,6 +423,12 @@ class Mammotion:
             # access token and the server's actual message is lost.
             msg = getattr(login_response, "msg", None) or "Login failed"
             code = getattr(login_response, "code", None)
+            # Close this attempt's aiohttp session: each failed retry otherwise leaked
+            # one ("Unclosed client session" errors piling up during backoff).
+            try:
+                await mammotion_http._session.close()
+            except Exception:
+                pass
             raise UnauthorizedException(f"Mammotion login (v2) returned no data: {msg} (code {code})")
         await mammotion_http.get_user_device_page()
         device_list = await mammotion_http.get_user_device_list()
