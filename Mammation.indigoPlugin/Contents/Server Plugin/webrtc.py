@@ -1219,33 +1219,19 @@ def start_webrtc_http(plugin):
                 except Exception:
                     pass
 
-                # Join (with one retry on 29003)
+                # Nudge the mower to publish — exactly what Mammotion-HA does
+                # (camera._async_nudge_stream). HA never sends the agora
+                # join/set_video command: the stream/token request itself makes the
+                # mower publish. This plugin used to send set_video(position=LEFT,
+                # vi_switch=1) here; it silently failed with 29004 until 2025.1.154
+                # fixed command routing, and once it actually reached the mower the
+                # feed went black. Best-effort: a failed nudge must not block viewing.
                 try:
                     from pymammotion.mammotion.commands.mammotion_command import MammotionCommand
-                    cmd = MammotionCommand(mower_name, int(account_id)).device_agora_join_channel_with_position(enter_state=1)
-                    await plugin._send_raw_cloud(device, cmd)
+                    nudge = MammotionCommand(mower_name, int(account_id)).send_todev_ble_sync(sync_type=3)
+                    await plugin._send_raw_cloud(device, nudge)
                 except Exception as ex:
-                    # Reuse the plugin's central auth detector
-                    try:
-                        is_auth = getattr(plugin, "_is_auth_error", None)
-                        auth_err = bool(is_auth and is_auth(ex))
-                    except Exception:
-                        auth_err = False
-
-                    if auth_err:
-                        try:
-                            # Immediate re-login and short wait, then retry once
-                            await plugin._cloud_relogin_once(dev.id, min_interval=0.0)
-                            await asyncio.sleep(1.0)
-                            from pymammotion.mammotion.commands.mammotion_command import MammotionCommand as _MC
-                            cmd2 = _MC(mower_name, int(account_id)).device_agora_join_channel_with_position(
-                                enter_state=1
-                            )
-                            await plugin._send_raw_cloud(device, cmd2)
-                        except Exception as ex2:
-                            return _json_error(f"join failed: {ex2}")
-                    else:
-                        return _json_error(f"join failed: {ex}")
+                    plugin.logger.debug(f"Stream nudge (ble_sync 3) not delivered: {ex}")
 
                 # Small delay, then fetch fresh subscription
                 try:
@@ -1327,9 +1313,9 @@ def start_webrtc_http(plugin):
                         account_id = plugin._user_account_id.get(dev_id)
                         if mgr and mower_name and account_id and dev:
                             device = mgr.get_device_by_name(mower_name)
-                            from pymammotion.mammotion.commands.mammotion_command import MammotionCommand
-                            cmd = MammotionCommand(mower_name, int(account_id)).device_agora_join_channel_with_position(enter_state=0)
-                            await plugin._send_raw_cloud(device, cmd)
+                            # No camera command on stop: HA sends none, and the set_video
+                            # vi_switch=0 this used to send could leave the camera off.
+                            plugin.logger.debug(f"Stream stopped for '{dev.name}' (Agora leave handled by the browser)")
                     except Exception as ex:
                         plugin.logger.error(f"Stop stream leave failed: {ex}")
                 plugin._webrtc_tokens = {}
@@ -1715,6 +1701,9 @@ def start_webrtc_http(plugin):
                       remoteUsers.push(user);
                       // If preferred camera, set index
                       if(preferredUid && user.uid.toString()===preferredUid){
+                        currentIndex=remoteUsers.length-1;
+                      }else if(!preferredUid && user.uid===1){
+                        // HA's primary feed: the mower publishes its front/left camera as uid 1.
                         currentIndex=remoteUsers.length-1;
                       }
                       updateSwitchButton();
