@@ -1270,12 +1270,31 @@ def start_webrtc_http(plugin):
                 except Exception:
                     expire = 0
 
+                try:
+                    open_encrypt = int(raw.get("openEncrypt") or 0)
+                except Exception:
+                    open_encrypt = 0
+                enc_key = raw.get("key") or ""
+                enc_salt = raw.get("salt") or ""
+                if open_encrypt and not (enc_key and enc_salt):
+                    plugin.logger.warning(
+                        f"Stream for '{dev.name}' is encrypted (openEncrypt={open_encrypt}) but no key/salt "
+                        f"was returned — video will be black"
+                    )
+                else:
+                    plugin.logger.debug(f"Stream openEncrypt={open_encrypt} for '{dev.name}'")
+
                 plugin._webrtc_tokens = {
                     "app_id": str(app_id),
                     "channel": str(channel),
                     "token": str(token),
                     "uid": str(uid),
                     "expire": expire,
+                    # Channel encryption material for the browser SDK (LAN-only page,
+                    # same trust level as the token itself).
+                    "open_encrypt": open_encrypt,
+                    "enc_key": str(enc_key),
+                    "enc_salt": str(enc_salt),
                 }
                 plugin._webrtc_active_dev_id = dev.id
 
@@ -1660,6 +1679,21 @@ def start_webrtc_http(plugin):
               if(AgoraRTC.disableLogUpload) AgoraRTC.disableLogUpload();
               client=AgoraRTC.createClient({mode:'live',codec:'vp8'});
               if(client.setClientRole) await client.setClientRole('host');
+
+              // Mammotion encrypts the channel (AES_256_GCM2) when open_encrypt is set.
+              // Without matching config the subscribe succeeds but every frame fails to
+              // decrypt, which renders as black video. Must be set before join().
+              if(t.open_encrypt){
+                if(t.enc_key && t.enc_salt){
+                  const bin=atob(t.enc_salt);
+                  const salt=new Uint8Array(bin.length);
+                  for(let i=0;i<bin.length;i++) salt[i]=bin.charCodeAt(i);
+                  client.setEncryptionConfig('aes-256-gcm2', t.enc_key, salt);
+                  setStatus('Channel encryption enabled');
+                }else{
+                  setStatus('Stream is encrypted but no key was provided — expect black video');
+                }
+              }
 
               client.on('connection-state-change',(cur, prev, reason)=>{
                 if(cur==='DISCONNECTED'){
