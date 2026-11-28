@@ -1504,6 +1504,39 @@ def start_webrtc_http(plugin):
               </div>
             </div>
             <script>
+            // Capture every RTCPeerConnection the Agora SDK creates, so the health line
+            // can read WebRTC's own inbound-rtp stats (codec, frames received vs
+            // decoded, decoder) — Agora's codecType is blank on some WebKit builds.
+            (function(){
+              const Orig=window.RTCPeerConnection;
+              if(!Orig || Orig.__mmWrapped) return;
+              window.__mmPCs=[];
+              function Wrapped(...args){ const pc=new Orig(...args); window.__mmPCs.push(pc); return pc; }
+              Wrapped.prototype=Orig.prototype;
+              Object.setPrototypeOf(Wrapped, Orig);
+              Wrapped.__mmWrapped=true;
+              window.RTCPeerConnection=Wrapped;
+            })();
+            async function rtcVideoDiag(){
+              const out=[];
+              for(const pc of (window.__mmPCs||[])){
+                if(pc.connectionState==='closed') continue;
+                let rep; try{ rep=await pc.getStats(); }catch(e){ continue; }
+                const codecs={};
+                rep.forEach(r=>{ if(r.type==='codec') codecs[r.id]=r; });
+                rep.forEach(r=>{
+                  if(r.type!=='inbound-rtp' || (r.kind||r.mediaType)!=='video') return;
+                  const c=codecs[r.codecId]||{};
+                  const prof=(c.sdpFmtpLine||'').match(/profile-level-id=([0-9a-fA-F]+)/);
+                  out.push((c.mimeType||'codec?')+(prof?' plid='+prof[1]:'')
+                    +' rx='+(r.framesReceived??'?')+' dec='+(r.framesDecoded??'?')
+                    +' key='+(r.keyFramesDecoded??'?')+' drop='+(r.framesDropped??'?')
+                    +' pli='+(r.pliCount??'?')+' nack='+(r.nackCount??'?')
+                    +(r.decoderImplementation?' decoder='+r.decoderImplementation:''));
+                });
+              }
+              return out.join(' | ');
+            }
             let client=null;
             let remoteUsers=[];          // Array of Agora remote user objects with videoTrack
             let currentIndex=0;          // Index of current displayed user
@@ -1721,6 +1754,7 @@ def start_webrtc_http(plugin):
                 vhealth.textContent='[sdk '+(AgoraRTC.VERSION||window.__mmSdkVer)+' '+codec+'] uid '+u.uid+': '+(st.receiveResolutionWidth||0)+'x'+(st.receiveResolutionHeight||0)
                   +' recv '+recv+'fps render '+rend+'fps '+Math.round((st.receiveBitrate||0)/1000)+'kbps'+hint;
                 if(v && v.paused && recv>0) showTapOverlay();
+                rtcVideoDiag().then(d=>{ if(d) vhealth.textContent+=' || '+d; }).catch(()=>{});
               }, 2000);
             }
             function stopHealth(){ if(healthTimer){clearInterval(healthTimer); healthTimer=null;} vhealth.style.display='none'; }
