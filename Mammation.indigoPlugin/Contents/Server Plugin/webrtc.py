@@ -1464,6 +1464,9 @@ def start_webrtc_http(plugin):
             #disclaimer p{max-width:480px;font-size:14px;line-height:1.5;margin:0 0 12px}
             #disclaimer button{margin-top:10px}
             #switchCameraBtn{display:none}
+            #tapOverlay{position:fixed;inset:0;display:none;align-items:center;justify-content:center;z-index:35;background:rgba(0,0,0,.35)}
+            #tapOverlay button{font-size:18px;padding:14px 22px}
+            #vhealth{position:fixed;bottom:8px;left:8px;background:rgba(0,0,0,.55);padding:4px 8px;border-radius:4px;font-size:11px;z-index:30;display:none}
             </style>
             </head>
             <body>
@@ -1484,6 +1487,8 @@ def start_webrtc_http(plugin):
                 </div>
               </div>
               <div id="status">Idle.</div>
+              <div id="vhealth"></div>
+              <div id="tapOverlay"><button id="tapPlayBtn">&#9654; Tap to start video</button></div>
               <div id="joystick">
                 <div class="jbtn j-up"   data-dir="up">▲</div>
                 <div class="jbtn j-down" data-dir="down">▼</div>
@@ -1633,7 +1638,8 @@ def start_webrtc_http(plugin):
               container.appendChild(label);
               videoStage.appendChild(container);
               if(user.videoTrack){
-                user.videoTrack.play(vidDiv);
+                user.videoTrack.play(vidDiv, {fit:'contain'});
+                ensureVideoPlaying(vidDiv);
               }
               if(preferredUid && user.uid.toString()===preferredUid){
                 // Already showing preferred
@@ -1659,10 +1665,55 @@ def start_webrtc_http(plugin):
             });
             dockBtn.addEventListener('click', sendDock);  // NEW
             
+            // ---- Embedded/kiosk robustness ----
+            // In an iframe (no user gesture) the browser may refuse to start playback:
+            // the track subscribes fine but the <video> stays paused, i.e. black.
+            const tapOverlay=document.getElementById('tapOverlay');
+            const vhealth=document.getElementById('vhealth');
+            function showTapOverlay(){ tapOverlay.style.display='flex'; }
+            document.getElementById('tapPlayBtn').addEventListener('click', ()=>{
+              tapOverlay.style.display='none';
+              document.querySelectorAll('#videoStage video').forEach(v=>{ v.muted=true; v.play().catch(()=>{}); });
+              remoteUsers.forEach(u=>{ try{ if(u.audioTrack) u.audioTrack.play(); }catch(e){} });
+              showCurrentVideo();
+            });
+            function ensureVideoPlaying(vidDiv){
+              setTimeout(()=>{
+                const v=vidDiv.querySelector('video');
+                if(!v) return;
+                v.muted=true; v.playsInline=true;
+                if(v.paused){ v.play().catch(()=>showTapOverlay()); }
+              }, 800);
+            }
+            // On-screen receive stats: tells "no frames arriving" (network/mower) apart
+            // from "frames arriving but not rendered" (autoplay/visibility) without a console.
+            let healthTimer=null;
+            function startHealth(){
+              stopHealth();
+              vhealth.style.display='block';
+              healthTimer=setInterval(()=>{
+                if(!client){ stopHealth(); return; }
+                const u=remoteUsers[currentIndex];
+                if(!u){ vhealth.textContent='video: waiting for publisher'; return; }
+                const st=(client.getRemoteVideoStats&&client.getRemoteVideoStats()[u.uid])||{};
+                const v=document.querySelector('#videoStage video');
+                const recv=st.receiveFrameRate||0, rend=st.renderFrameRate||0;
+                let hint='';
+                if(recv===0) hint=' — no frames arriving';
+                else if(v && v.paused) hint=' — frames arriving but playback paused (tap to start)';
+                else if(rend===0) hint=' — frames arriving but not rendering';
+                vhealth.textContent='uid '+u.uid+': '+(st.receiveResolutionWidth||0)+'x'+(st.receiveResolutionHeight||0)
+                  +' recv '+recv+'fps render '+rend+'fps '+Math.round((st.receiveBitrate||0)/1000)+'kbps'+hint;
+                if(v && v.paused && recv>0) showTapOverlay();
+              }, 2000);
+            }
+            function stopHealth(){ if(healthTimer){clearInterval(healthTimer); healthTimer=null;} vhealth.style.display='none'; }
+
             async function joinAgora(t){
               if(!window.AgoraRTC) throw new Error('SDK missing');
               if(AgoraRTC.setLogLevel) AgoraRTC.setLogLevel(4);
               if(AgoraRTC.disableLogUpload) AgoraRTC.disableLogUpload();
+              AgoraRTC.onAutoplayFailed=()=>showTapOverlay();
               client=AgoraRTC.createClient({mode:'live',codec:'vp8'});
               if(client.setClientRole) await client.setClientRole('host');
 
@@ -1683,7 +1734,14 @@ def start_webrtc_http(plugin):
 
               client.on('connection-state-change',(cur, prev, reason)=>{
                 if(cur==='DISCONNECTED'){
-                  setStatus('Connection lost: '+reason+' (Press Play to reconnect)');
+                  stopHealth();
+                  if(reason==='UID_BANNED' || reason==='UID_CONFLICT'){
+                    // Every viewer shares the stream token's single uid, so opening the
+                    // player somewhere else (another browser/kiosk) evicts this one.
+                    setStatus('Another viewer took over the stream (only one viewer at a time). Press Play to take it back.');
+                  }else{
+                    setStatus('Connection lost: '+reason+' (Press Play to reconnect)');
+                  }
                   stopBtn.disabled=true;
                   playBtn.disabled=false;
                   stopContinuousAll();
@@ -1735,6 +1793,7 @@ def start_webrtc_http(plugin):
               // Join
               await client.join(t.app_id, t.channel, t.token||null, t.uid?parseInt(t.uid):null);
               setStatus('Joined channel. Awaiting video…');
+              startHealth();
 
               stopBtn.disabled=false;
 
