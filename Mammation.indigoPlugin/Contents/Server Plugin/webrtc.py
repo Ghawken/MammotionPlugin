@@ -1599,7 +1599,16 @@ def start_webrtc_http(plugin):
               return new Promise((resolve,reject)=>{
                 if(window.AgoraRTC){resolve();return;}
                 const s=document.createElement('script');
-                s.src='https://download.agora.io/sdk/release/AgoraRTC_N.js';
+                // Pinned: the unversioned AgoraRTC_N.js URL always serves the latest
+                // release, so the SDK changed underneath the player with no plugin
+                // update (4.24.10 replaced 4.24.9 on 2026-11-16). Override with
+                // ?sdk=<version> (e.g. ?sdk=4.24.10) or ?sdk=latest to test others.
+                const sdkParam=new URLSearchParams(location.search).get('sdk');
+                const sdkVer=(sdkParam && /^(latest|[0-9]+[.][0-9]+[.][0-9]+)$/.test(sdkParam)) ? sdkParam : '4.24.9';
+                s.src = sdkVer==='latest'
+                  ? 'https://download.agora.io/sdk/release/AgoraRTC_N.js'
+                  : 'https://download.agora.io/sdk/release/AgoraRTC_N-'+sdkVer+'.js';
+                window.__mmSdkVer=sdkVer;
                 s.onload=()=>resolve();
                 s.onerror=()=>reject(new Error('SDK load failed'));
                 document.head.appendChild(s);
@@ -1699,10 +1708,17 @@ def start_webrtc_http(plugin):
                 const v=document.querySelector('#videoStage video');
                 const recv=st.receiveFrameRate||0, rend=st.renderFrameRate||0;
                 let hint='';
-                if(recv===0) hint=' — no frames arriving';
+                // Bytes arriving with 0x0 / 0fps means the browser can't decode the
+                // publisher's codec: name it, plus what this browser can decode.
+                const codec=st.codecType||'?';
+                if((st.receiveBitrate||0)>0 && recv===0){
+                  const sup=(window.__mmSupportedVideo||[]).join('/')||'?';
+                  hint=' — receiving data but 0 frames decoded: codec '+codec+' unsupported here? (this browser decodes: '+sup+')';
+                }
+                else if(recv===0) hint=' — no frames arriving';
                 else if(v && v.paused) hint=' — frames arriving but playback paused (tap to start)';
                 else if(rend===0) hint=' — frames arriving but not rendering';
-                vhealth.textContent='uid '+u.uid+': '+(st.receiveResolutionWidth||0)+'x'+(st.receiveResolutionHeight||0)
+                vhealth.textContent='[sdk '+(AgoraRTC.VERSION||window.__mmSdkVer)+' '+codec+'] uid '+u.uid+': '+(st.receiveResolutionWidth||0)+'x'+(st.receiveResolutionHeight||0)
                   +' recv '+recv+'fps render '+rend+'fps '+Math.round((st.receiveBitrate||0)/1000)+'kbps'+hint;
                 if(v && v.paused && recv>0) showTapOverlay();
               }, 2000);
@@ -1714,6 +1730,10 @@ def start_webrtc_http(plugin):
               if(AgoraRTC.setLogLevel) AgoraRTC.setLogLevel(4);
               if(AgoraRTC.disableLogUpload) AgoraRTC.disableLogUpload();
               AgoraRTC.onAutoplayFailed=()=>showTapOverlay();
+              try{
+                const sc=await AgoraRTC.getSupportedCodec();
+                window.__mmSupportedVideo=(sc && sc.video)||[];
+              }catch(e){ window.__mmSupportedVideo=['unknown']; }
               client=AgoraRTC.createClient({mode:'live',codec:'vp8'});
               if(client.setClientRole) await client.setClientRole('host');
 
