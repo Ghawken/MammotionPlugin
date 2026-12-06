@@ -7,6 +7,8 @@ Indigo Domo plugin for Mammotion mowers featuring:
 - Built‑in WebRTC (Agora) viewer served by the plugin
 - On‑screen joystick controls (forward/back/left/right with speed)
 - One‑click Dock command
+- Start any task saved in the Mammotion app from an Indigo Action
+- Fast status updates (≈5 s while mowing, seconds after any job command)
 - Human‑readable device states designed for Control Pages, triggers, and conditions
 - Simple, robust async server and logging setup
 
@@ -40,7 +42,9 @@ Indigo Domo plugin for Mammotion mowers featuring:
 
 ## Installation
 
-1. Download or clone this repository.
+**Download the latest release:** https://github.com/Ghawken/MammotionPlugin/releases/latest
+
+1. Download the latest release (or clone this repository).
 2. Open the Mammation.indigoPlugin bundle to install into Indigo.
 3. Enable the plugin in Indigo (Plugins menu).
 4. Configure your Mammotion account details in the device or plugin configuration.
@@ -62,6 +66,13 @@ Indigo Domo plugin for Mammotion mowers featuring:
   - POST /webrtc/move_release — stop continuous move
   - POST /webrtc/dock — return_to_dock
 
+- Player options: `?auto=0` (don't auto‑play), `?joystick=1`, `?sdk=4.24.9` (Agora SDK version; default pinned).
+- The player shows a small health line (codec, frames received/decoded) to help diagnose a black picture.
+
+Video codec note
+- Current mower firmware publishes the camera as **H.265 (HEVC)**. Desktop browsers and current iOS/iPadOS (18+) play it.
+- **iPadOS/iOS 17 and older** cannot decode H.265 over WebRTC, so the picture stays black there (the health line shows `codec? rx=0`). This is a device limitation; use a device on iOS 18+ or a desktop browser.
+
 Notes
 - Use the Joystick button to toggle overlay. Hold a direction for continuous motion (auto‑stops after ~10s or on release).
 - Preferred camera and joystick speed persist in localStorage.
@@ -80,6 +91,20 @@ Movement (Action Group actions, each takes a speed float 0.1–1.0):
 Dock:
 - Return to Dock — sends return_to_dock
   - Also available as the Dock button in the WebRTC viewer.
+- Leave Dock
+
+Jobs / tasks:
+- **Start Task (saved in app)** — choose any task/schedule saved in the Mammotion app (enabled or disabled) and run it now. If the list is incomplete, close and reopen the dialog after a few seconds while the plugin reads all tasks from the mower.
+- Start Mowing (Advanced) — choose areas and mowing parameters
+- Pause Mowing, Cancel Task
+- Select Work Area — writes the chosen area to the area_name / zone_hash states
+- Refresh Area List
+
+Settings:
+- Blade height, cutter speed mode, mowing speed, traversal / turning mode
+- Rain detection, sidelight, manual light, night light (set and read)
+
+After any job command the plugin restarts the mower's live status reports and polls quickly for a few minutes, so states change within seconds.
 
 Stream control (from viewer page):
 - Play — refresh subscription, join channel, return tokens
@@ -116,6 +141,8 @@ Mower Status
 - work_mode (string/enum)
 - speed_mode (string/enum)
 - state_summary (string)
+- status_combined (string) — e.g. "Mowing Front Lawn, remaining 40%, battery 78%", "Returning to Dock", "Docked and Charging"
+- progress_percent / progress_remaining (int)
 
 Power / Blades
 - battery_percent (number)
@@ -162,6 +189,17 @@ The viewer is served over plain HTTP for LAN use. If exposing externally, use an
   - Ensure the mower isn’t docked/locked/returning.
   - Confirm forward/back use linear and left/right use angular (this plugin does).
 - Connection loss: Movement auto‑stops. Press Play to reconnect.
+- Black video on an older iPad/iPhone (iOS 17 or earlier): the mower streams H.265, which these devices can't play over WebRTC — see the video codec note above.
+- Account locked / "account deactivated" (Mammotion code 40212): too many failed logins. The plugin backs off for an hour; check your password in the Mammotion app first.
+- The plugin keeps the cloud connection alive by itself (token refresh and MQTT watchdog); no restart should be needed after long uptimes.
+
+## Recent changes
+
+- **2025.1.163** — Much faster status updates after job commands and while mowing; docked detection while charging.
+- **2025.1.162** — All saved tasks now appear in Start Task (tasks were dropped while the map was loading).
+- **2025.1.161** — New Start Task action; fixed empty Select Work Area menu.
+- **2025.1.155–160** — Connection persistence (MQTT credential refresh, watchdog), WebRTC player robustness and diagnostics, Agora SDK pinned.
+- **2025.1.154** — Commands work on mowers migrated to Mammotion MQTT (fixes error 29004 "device is unbind").
 
 ## Credits
 
