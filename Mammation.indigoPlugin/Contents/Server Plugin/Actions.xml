@@ -168,7 +168,7 @@
         <ConfigUI>
             <Field id="areaHash" type="menu">
                 <Label>Choose area:</Label>
-                <List class="self" method="area_menu" dynamicReload="true"/>
+                <List class="self" method="areas_menu" dynamicReload="true"/>
             </Field>
             <Field id="info" type="label" fontColor="darkgray" fontSize="small">
                 <Label>This writes the selected area’s name to the “area_name” state and its hash to “zone_hash”.</Label>
@@ -287,6 +287,19 @@
     <Action id="leaveDock" deviceFilter="self">
         <Name>Leave Dock</Name>
         <CallbackMethod>leave_dock_action</CallbackMethod>
+    </Action>
+    <Action id="startTask" deviceFilter="self">
+        <Name>Start Task (saved in app)</Name>
+        <CallbackMethod>start_task_action</CallbackMethod>
+        <ConfigUI>
+            <Field id="planId" type="menu">
+                <Label>Task:</Label>
+                <List class="self" method="plans_menu" dynamicReload="true"/>
+            </Field>
+            <Field id="info" type="label" fontColor="darkgray" fontSize="small">
+                <Label>Runs a task/schedule you created in the Mammotion app, now. If the list is empty, close and reopen this dialog after a few seconds.</Label>
+            </Field>
+        </ConfigUI>
     </Action>
     <Action id="cancelTask" deviceFilter="self">
         <Name>Cancel Task</Name>

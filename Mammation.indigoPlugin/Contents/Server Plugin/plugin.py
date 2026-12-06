@@ -201,51 +201,6 @@ class Plugin(indigo.PluginBase):
         except Exception:
             return "localhost"
 
-    # New: dynamic Areas menu for Actions.xml
-    def areas_menu(self, filter_str: str = "", values_dict: "indigo.Dict" = None, type_id: str = "",
-                   target_id: int = 0) -> list:
-        """
-        Build the Areas list for the action dialog.
-        - Never return empty IDs (Indigo rejects them).
-        - If fetching, return a sentinel option with a non-empty ID.
-        """
-        try:
-            dev_id = 0
-            if target_id:
-                dev_id = int(target_id)
-            elif values_dict:
-                tid = values_dict.get("targetId") or values_dict.get("deviceId") or values_dict.get("devId")
-                if tid:
-                    try:
-                        dev_id = int(tid)
-                    except Exception:
-                        pass
-
-            if not dev_id:
-                return [("no_device", "No device context")]
-
-            cache = self._areas_cache.get(dev_id, [])
-            if not cache:
-                # Kick off async fetch and return a placeholder (non-empty ID)
-                if getattr(self, "_event_loop", None):
-                    self._event_loop.call_soon_threadsafe(asyncio.create_task, self._fetch_areas(dev_id))
-                return [("fetching", "Fetching areas...")]
-            # Build sorted list with safe, non-empty IDs
-            items = []
-            for item in sorted(cache, key=lambda x: (str(x.get("name") or "")).lower()):
-                raw_id = item.get("id")
-                name = str(item.get("name") or raw_id)
-                # Ensure non-empty string ID
-                val = str(raw_id) if raw_id is not None and str(raw_id).strip() else f"id_{abs(hash(name))}"
-                items.append((val, name))
-            return items if items else [("no_areas", "No areas found")]
-        except Exception as exc:
-            try:
-                self.logger.debug(f"areas_menu error: {exc}")
-            except Exception:
-                pass
-            return [("err", "Error building list")]
-
     @staticmethod
     async def _send_raw_cloud(device, command: bytes):
         """Send raw protobuf command bytes via the device's actual cloud transport.
@@ -2623,7 +2578,12 @@ class Plugin(indigo.PluginBase):
             try:
                 sel_hash = int(raw)
             except Exception:
-                self.logger.error(f"Select Work Area: invalid area hash '{raw}' for '{dev.name}'")
+                if raw in ("fetching", "no_device", "no_areas", "err"):
+                    self.logger.warning(
+                        f"Select Work Area: area list was not loaded yet for '{dev.name}' - "
+                        f"reopen the action, wait for the areas to appear, then choose one")
+                else:
+                    self.logger.error(f"Select Work Area: invalid area hash '{raw}' for '{dev.name}'")
                 return
 
             mgr = self._mgr.get(dev.id)
@@ -3297,6 +3257,81 @@ class Plugin(indigo.PluginBase):
             self._schedule(dev.id, _do())
         except Exception:
             self.logger.exception("cancel_task_action failed")
+
+    # ---- Saved tasks (app "Tasks"/schedules) ----
+    _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+    def _saved_plans(self, dev_id: int) -> dict:
+        """Return {plan_id: Plan} cached by the library (read via read_plan)."""
+        try:
+            mgr = self._mgr.get(dev_id)
+            name = self._mower_name.get(dev_id)
+            if not mgr or not name:
+                return {}
+            mowing_device = mgr.mower(name)
+            m = getattr(mowing_device, "map", None) if mowing_device else None
+            plan = getattr(m, "plan", None) if m else None
+            return plan if isinstance(plan, dict) else {}
+        except Exception:
+            return {}
+
+    def _plan_label(self, plan) -> str:
+        name = (getattr(plan, "task_name", "") or getattr(plan, "job_name", "") or "").strip()
+        if not name:
+            name = f"Task {getattr(plan, 'plan_id', '?')}"
+        extra = []
+        start = (getattr(plan, "start_time", "") or "").strip()
+        if start:
+            extra.append(start)
+        week = int(getattr(plan, "week", 0) or 0)
+        days = [d for i, d in enumerate(self._WEEKDAYS) if week & (1 << i)]
+        if days:
+            extra.append(",".join(days))
+        zones = getattr(plan, "zone_hashs", None) or []
+        if zones:
+            extra.append(f"{len(zones)} area{'s' if len(zones) != 1 else ''}")
+        return f"{name} ({' '.join(extra)})" if extra else name
+
+    def plans_menu(self, filter_str: str = "", values_dict=None, type_id: str = "", target_id: int = 0) -> list:
+        """Dynamic list of saved tasks for the Start Task action."""
+        try:
+            dev_id = int(target_id or 0)
+        except Exception:
+            dev_id = 0
+        if not dev_id:
+            return [("none", "No device context")]
+        plans = self._saved_plans(dev_id)
+        items = []
+        for pid, plan in plans.items():
+            pid = str(getattr(plan, "plan_id", "") or pid).strip()
+            if pid:
+                items.append((pid, self._plan_label(plan)))
+        if items:
+            items.sort(key=lambda t: t[1].lower())
+            return items
+        # Nothing cached yet: ask the mower and show a placeholder
+        if self._mgr.get(dev_id) and self._event_loop:
+            self._schedule(dev_id, self._send_command(dev_id, "read_plan", sub_cmd=2, plan_index=0))
+        return [("none", "No saved tasks yet - reopen in a few seconds")]
+
+    def start_task_action(self, action, dev):
+        """Start a task saved in the Mammotion app (like HA's start_task)."""
+        try:
+            plan_id = str(action.props.get("planId", "") or "").strip()
+            if not plan_id or plan_id == "none":
+                self.logger.warning(f"Start Task for '{dev.name}': no task selected")
+                return
+            plan = self._saved_plans(dev.id).get(plan_id)
+            label = self._plan_label(plan) if plan is not None else plan_id
+            self.logger.info(f"Start task '{label}' requested for '{dev.name}'")
+
+            async def _do():
+                await self._send_command(dev.id, "single_schedule", plan_id=plan_id)
+                await self._request_quick_sync(dev.id)
+
+            self._schedule(dev.id, _do())
+        except Exception:
+            self.logger.exception("start_task_action failed")
 
     def move_forward_action(self, action, dev):
         try:
