@@ -1559,8 +1559,9 @@ class Plugin(indigo.PluginBase):
             while not self.stopThread:
                 await self._refresh_states(dev_id)
 
-                keepalive_counter = (keepalive_counter + 1) % 6  # every ~6 cycles
-                if keepalive_counter == 0:
+                fast = self._fast_poll_active(dev_id)
+                keepalive_counter = (keepalive_counter + 1) % 2
+                if fast or keepalive_counter == 0:  # 5s while active, ~60s idle
                     try:
                         mgr = self._mgr.get(dev_id)
                         name = self._mower_name.get(dev_id)
@@ -1604,13 +1605,7 @@ class Plugin(indigo.PluginBase):
                     # non-fatal
                     self.logger.debug(f"Exception in Plan:", exc_info=True)
                 # If working, poll faster (like HA WORKING_INTERVAL); otherwise default
-                try:
-                    dev = indigo.devices.get(dev_id)
-                    wm = (dev.states.get("state_raw") or "").strip()
-                    # crude: treat 'MODE_WORKING' or '19/13' combos as active
-                    sleep_s = 5 if ("WORKING" in dev.states.get("work_mode", "")) else 30
-                except Exception:
-                    sleep_s = 30
+                sleep_s = 5 if self._fast_poll_active(dev_id) else 30
                 await asyncio.sleep(sleep_s)
         except asyncio.CancelledError:
             return
@@ -2009,7 +2004,7 @@ class Plugin(indigo.PluginBase):
                         parts.append("Blades On")
                     if charging:
                         parts.append("Charging")
-                    if parts:
+                    if mode_name:
                         kv.append({"key": "state_summary", "value": " | ".join(parts)})
 
                 # Booleans for convenience
@@ -2030,7 +2025,7 @@ class Plugin(indigo.PluginBase):
                     try:
                         from pymammotion.utility.constant import WorkMode as _WM2
                         # Consider 'ready' + charging as docked (heuristic)
-                        docked = bool(charging) and (mode_int is not None and mode_int == int(_WM2.MODE_READY))
+                        docked = bool(charging) and mode_int in (int(_WM2.MODE_READY), 15)  # 15 = MODE_CHARGING
                     except Exception:
                         docked = False
                     kv.append({"key": "docked", "value": docked})
@@ -2355,6 +2350,8 @@ class Plugin(indigo.PluginBase):
                     delay=delay,
                     min_interval=(0.8 if key not in nosync else 1.5),
                 )
+            if key in self._JOB_COMMANDS:
+                self._after_job_command(dev_id, key)
             return
 
         except Exception as ex:
@@ -2428,6 +2425,66 @@ class Plugin(indigo.PluginBase):
         except Exception:
             pass
 ## Actions
+    # ---- Fast status after job commands (mirrors HA send_command_and_update) ----
+    _JOB_COMMANDS = frozenset({
+        "start_job", "single_schedule", "cancel_job", "cancel_task", "pause_execute_task",
+        "resume_execute_task", "return_to_dock", "leave_dock", "release_from_dock",
+    })
+    _FAST_POLL_AFTER_COMMAND = 180.0  # seconds of 5s polling after a job command
+    _ACTIVE_MODES = (13, 14)  # MODE_WORKING, MODE_RETURNING
+
+    async def _request_iot_sync(self, dev_id: int):
+        """Start the mower's periodic status reports (HA async_request_iot_sync)."""
+        from pymammotion.proto import RptAct, RptInfoType
+        await self._send_command(
+            dev_id,
+            "request_iot_sys",
+            rpt_act=RptAct.RPT_START,
+            rpt_info_type=[
+                RptInfoType.RIT_DEV_STA,
+                RptInfoType.RIT_DEV_LOCAL,
+                RptInfoType.RIT_WORK,
+                RptInfoType.RIT_MAINTAIN,
+                RptInfoType.RIT_BASESTATION_INFO,
+                RptInfoType.RIT_VIO,
+            ],
+            timeout=10000,
+            period=3000,
+            no_change_period=4000,
+            count=0,
+        )
+
+    def _after_job_command(self, dev_id: int, key: str):
+        """A job changed state: get fresh reports now instead of waiting for the next slow poll."""
+        if not hasattr(self, "_fast_poll_until"):
+            self._fast_poll_until = {}
+        self._fast_poll_until[dev_id] = time.monotonic() + self._FAST_POLL_AFTER_COMMAND
+
+        async def _burst():
+            try:
+                await self._request_iot_sync(dev_id)
+            except Exception as ex:
+                self.logger.debug(f"request_iot_sys after {key} failed: {ex}")
+            for wait in (2, 4, 6, 10):
+                await asyncio.sleep(wait)
+                try:
+                    await self._send_command(dev_id, "get_report_cfg")
+                except Exception:
+                    pass
+                self._schedule_state_refresh(dev_id, delay=1.0)
+
+        asyncio.create_task(_burst())
+
+    def _fast_poll_active(self, dev_id: int) -> bool:
+        try:
+            if time.monotonic() < getattr(self, "_fast_poll_until", {}).get(dev_id, 0.0):
+                return True
+            dev = indigo.devices.get(dev_id)
+            raw = str(dev.states.get("state_raw", "") or "").strip()
+            return raw.isdigit() and int(raw) in self._ACTIVE_MODES
+        except Exception:
+            return False
+
     async def _request_quick_sync(self, dev_id: int):
         """
         Ask the mower to push status soon after a command, for snappier UI.
