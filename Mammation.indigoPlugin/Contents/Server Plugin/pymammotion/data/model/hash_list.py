@@ -222,12 +222,11 @@ class HashList(DataClassORJSONMixin):
         self.dump = {hash_id: frames for hash_id, frames in self.dump.items() if hash_id in hashlist}
         self.svg = {hash_id: frames for hash_id, frames in self.svg.items() if hash_id in hashlist}
 
-        area_hashes = list(self.area.keys())
-        for hash_id, plan_task in self.plan.copy().items():
-            for item in plan_task.zone_hashs:
-                if item not in area_hashes:
-                    self.plan.pop(hash_id)
-                    break
+        # Plans are NOT pruned against self.area here: areas arrive frame by
+        # frame, so pruning while the map is still loading silently dropped
+        # saved tasks (only those whose areas happened to be loaded survived).
+        # Plans deleted on the device are removed by update_plan() when a full
+        # plan fetch completes (same approach as upstream replace_plans()).
 
         self.area_name = [
             area_item
@@ -341,8 +340,19 @@ class HashList(DataClassORJSONMixin):
         return target_dict.get(hash_data.hash)
 
     def update_plan(self, plan: Plan) -> None:
-        if plan.total_plan_num != 0:
-            self.plan[plan.plan_id] = plan
+        if plan.total_plan_num == 0 or not plan.plan_id:
+            return
+        self.plan[plan.plan_id] = plan
+        # Track a full fetch (index 0..total-1). When complete, make it the
+        # entire stored set so plans deleted on the device don't linger.
+        fetch = getattr(self, "_plan_fetch", None)
+        if plan.plan_index == 0 or fetch is None:
+            fetch = {}
+            object.__setattr__(self, "_plan_fetch", fetch)
+        fetch[plan.plan_id] = plan
+        if len(fetch) >= plan.total_plan_num:
+            self.plan = dict(fetch)
+            object.__setattr__(self, "_plan_fetch", None)
 
     def _get_path_type_mapping(self) -> dict[int, dict[int, FrameList]]:
         """Return mapping of PathType to corresponding hash dictionary."""

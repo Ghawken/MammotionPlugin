@@ -3306,8 +3306,16 @@ class Plugin(indigo.PluginBase):
             pid = str(getattr(plan, "plan_id", "") or pid).strip()
             if pid:
                 items.append((pid, self._plan_label(plan)))
+        total = 0
+        for plan in plans.values():
+            total = max(total, int(getattr(plan, "total_plan_num", 0) or 0))
+        self.logger.debug(f"plans_menu: {len(items)} task(s) cached, mower reports {total}")
+        if items and total > len(items) and self._mgr.get(dev_id) and self._event_loop:
+            # Incomplete list: re-read all tasks from the mower (library pages through them)
+            self._schedule(dev_id, self._send_command(dev_id, "read_plan", sub_cmd=2, plan_index=0))
+            items.append(("none", f"... loading {total - len(items)} more - reopen in a few seconds"))
         if items:
-            items.sort(key=lambda t: t[1].lower())
+            items.sort(key=lambda t: (t[0] == "none", t[1].lower()))
             return items
         # Nothing cached yet: ask the mower and show a placeholder
         if self._mgr.get(dev_id) and self._event_loop:
